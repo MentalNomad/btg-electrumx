@@ -1,0 +1,19 @@
+# BTG Core 21.3 isolated regtest; use only with this project's own datadir.
+# Replace the RPC placeholders through a protected local copy before startup.
+regtest=1
+server=1
+daemon=0
+txindex=1
+discover=0
+dnsseed=0
+listenonion=0
+[regtest]
+connect=0
+listen=1
+bind=127.0.0.1
+port=22444
+rpcbind=127.0.0.1
+rpcallowip=127.0.0.1
+rpcport=22443
+rpcuser=BTG_REGTEST_RPC_USER
+rpcpassword=REPLACE_WITH_RANDOM_LOCAL_SECRET

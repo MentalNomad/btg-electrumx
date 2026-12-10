@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+# Unified patches contain required single-space blank context lines.
+experiments/legacy-protocol/*.patch -whitespace
+patches/*.patch -whitespace
+# Preserve verbatim test output, including traceback whitespace-only lines.
+logs/*.log -whitespace
+*.png binary
+*.bin binary
+*.bundle binary
+*.whl binary

@@ -1,0 +1,9 @@
+/source/
+/dependencies/
+/.venv*/
+/runtime/
+/worktrees/
+/artifacts/
+__pycache__/
+*.pyc
+/config/trust/empty/

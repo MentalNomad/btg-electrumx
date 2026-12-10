@@ -1,0 +1,923 @@
+diff --git a/docs/environment.rst b/docs/environment.rst
+index 8217fc6..2de559a 100644
+--- a/docs/environment.rst
++++ b/docs/environment.rst
+@@ -286,6 +286,41 @@ These environment variables are optional:
+   the regex ``1\.[0-2]\.\d+``.
+ 
+ 
++.. envvar:: ALLOW_LEGACY_PROTOCOL
++
++  This local BTG compatibility build identifies itself as
++  ``ElectrumX 2.0.1+btglegacy1`` and defaults this option to false. Set it to
++  ``1``, ``true``, ``yes`` or ``on`` to enable the bounded legacy Electrum
++  protocol adapter. False values include an empty value, ``0``, ``false``,
++  ``no`` and ``off``. Any other value is rejected. Enabling this option with a
++  coin other than ``BitcoinGold``, ``BitcoinGoldTestnet`` or
++  ``BitcoinGoldRegtest`` prevents startup.
++
++  When enabled, the server advertises protocols 1.2 through 1.7. The adapter
++  supports the legacy BTG header subscription handshake used by BTCGPU's
++  Electrum 3.2.1 client, including its initial
++  ``blockchain.headers.subscribe([])`` request before ``server.version``, its
++  decoded 1.2 BTG header fields, the BTG 252-header chunk size, and repeated
++  identical ``server.version`` calls used as keepalives. Protocol 1.3 keeps its
++  distinct raw-header subscription default. Modern protocols retain their
++  normal header response shapes, resource costs, and :envvar:`MAX_SEND` limit.
++
++  The pre-version header request is limited to one request and the client must
++  negotiate protocol 1.2 within 10 seconds. Legacy client names are limited to
++  100 characters, and protocol version strings and ranges are bounded. The
++  adapter does not restore ``blockchain.address.*`` methods or protocols before
++  1.2. It has been checked with a focused protocol client; this is not a claim
++  that the full Electrum 3.2.1 wallet interface has been qualified.
++
++  Legacy sessions receive an empty ``server.peers.subscribe`` result. Configure
++  one explicit server endpoint and disable automatic server selection in the
++  old client; its peer discovery may otherwise choose servers that do not
++  support protocol 1.2.
++
++  Restart the server after changing this option. To stop accepting legacy
++  handshakes, unset it or set it to false and restart; existing connections
++  must be closed by that restart.
++
+ Resource Usage Limits
+ =====================
+ 
+diff --git a/src/electrumx/__init__.py b/src/electrumx/__init__.py
+index ce3ea4a..25c92c4 100644
+--- a/src/electrumx/__init__.py
++++ b/src/electrumx/__init__.py
+@@ -6,6 +6,6 @@ from electrumx.server.env import Env
+ 
+ 
+ BRANDING = "spesmilo"
+-__version__ = "2.0.1"
++__version__ = "2.0.1+btglegacy1"
+ version = f'ElectrumX {__version__}'
+ version_short = __version__
+diff --git a/src/electrumx/server/block_processor.py b/src/electrumx/server/block_processor.py
+index 8c3c19b..a74a2ee 100644
+--- a/src/electrumx/server/block_processor.py
++++ b/src/electrumx/server/block_processor.py
+@@ -822,7 +822,11 @@ class BlockProcessor:
+                     if not self._caught_up_event.is_set():
+                         await self._first_caught_up()
+                         self._caught_up_event.set()
+-                await self.blocks_event.wait()
++                async with ignore_after(max(0.1, self.prefetcher.polling_delay)):
++                    await self.blocks_event.wait()
++                if not self.blocks_event.is_set():
++                    await self._check_caught_up_tip()
++                    continue
+                 self.blocks_event.clear()
+                 if self.reorg_count:
+                     await self.reorg_chain(self.reorg_count)
+@@ -836,6 +840,31 @@ class BlockProcessor:
+         finally:
+             self.logger.info(f'_process_prefetched_blocks exiting')
+ 
++    async def _check_caught_up_tip(self) -> bool:
++        """Detect same-height tip replacements while the block queue is idle."""
++        local_height = self.height
++        local_tip = self.tip
++        daemon_height = self.daemon.cached_height()
++        if (not self._caught_up_event.is_set() or local_height < 0 or local_tip is None
++                or local_height != daemon_height or self.blocks_event.is_set()
++                or self.reorg_count):
++            return False
++
++        try:
++            hashes = await self.daemon.block_hex_hashes(local_height, 1)
++        except DaemonError as error:
++            self.logger.info(f'ignoring daemon error checking chain tip: {error}')
++            return False
++
++        # The block queue or indexed/daemon state may have moved during the RPC.
++        if (self.blocks_event.is_set() or self.reorg_count or self.height != local_height
++                or self.tip != local_tip or self.daemon.cached_height() != daemon_height):
++            return False
++        if len(hashes) == 1 and hashes[0] != hash_to_hex_str(local_tip):
++            await self.reorg_chain()
++            return True
++        return False
++
+     async def _first_caught_up(self) -> None:
+         self.logger.info(f'caught up to height {self.height}')
+         # Flush everything but with first_sync->False state.
+diff --git a/src/electrumx/server/env.py b/src/electrumx/server/env.py
+index 7ff2482..4746397 100644
+--- a/src/electrumx/server/env.py
++++ b/src/electrumx/server/env.py
+@@ -15,7 +15,7 @@ from typing import Type, Sequence
+ from aiorpcx import Service, ServicePart
+ 
+ import electrumx
+-from electrumx.lib.coins import Coin
++from electrumx.lib.coins import BitcoinGold, Coin
+ from electrumx.lib.env_base import EnvBase
+ 
+ 
+@@ -56,6 +56,13 @@ class Env(EnvBase):
+             network = self.default('NET', 'mainnet').strip()
+             self.coin = Coin.lookup_coin_class(coin_name, network)
+ 
++        legacy_protocol = self.default('ALLOW_LEGACY_PROTOCOL', '').strip().lower()
++        if legacy_protocol not in ('', '0', 'false', 'no', 'off', '1', 'true', 'yes', 'on'):
++            raise self.Error('ALLOW_LEGACY_PROTOCOL must be a boolean')
++        self.allow_legacy_protocol = legacy_protocol in ('1', 'true', 'yes', 'on')
++        if self.allow_legacy_protocol and not issubclass(self.coin, BitcoinGold):
++            raise self.Error('ALLOW_LEGACY_PROTOCOL is supported only for BitcoinGold networks')
++
+         # Peer discovery
+ 
+         self.peer_discovery = self.peer_discovery_enum()
+diff --git a/src/electrumx/server/session.py b/src/electrumx/server/session.py
+index eea3083..90b8bd9 100644
+--- a/src/electrumx/server/session.py
++++ b/src/electrumx/server/session.py
+@@ -92,6 +92,13 @@ def non_negative_integer(value: Any | int) -> int:
+                    f'{value} should be a non-negative integer')
+ 
+ 
++def legacy_non_negative_integer(value: Any, name: str) -> int:
++    """Validate legacy indexes without accepting bools or coercible values."""
++    if type(value) is not int or value < 0:
++        raise RPCError(BAD_REQUEST, f'{name} should be a non-negative integer')
++    return value
++
++
+ def assert_boolean(value: Any | bool) -> bool:
+     '''Return param value it is boolean otherwise raise an RPCError.'''
+     if value in (False, True):
+@@ -1072,7 +1079,8 @@ class SessionManager:
+             height: int,
+     ) -> None:
+         '''Notify sessions about height changes and touched addresses.'''
+-        height_changed = height != self.notified_height
++        height_changed = height != self.notified_height or (
++            height == self.db.db_height and self.db.db_tip != self.notified_tip)
+         if height_changed:
+             await self._refresh_hsub_results(height)
+             # Invalidate our history cache for touched hashXs
+@@ -1230,6 +1238,10 @@ class SessionBase(RPCSessionWithTaskGroup):
+         self.client_longname = 'unknown'
+         self.sv_seen = False  # has seen 'server.version' message?
+         self.sv_negotiated = asyncio.Event()  # done negotiating protocol version
++        self.allow_legacy_protocol = getattr(self.env, 'allow_legacy_protocol', False)
++        self.legacy_preversion_headers_subscribed = False
++        self.legacy_headers_raw = True
++        self.legacy_server_version_args = None
+         self.anon_logs = self.env.anon_logs
+         self.txs_sent = 0
+         self.log_me = SessionBase.log_new
+@@ -1308,10 +1320,30 @@ class SessionBase(RPCSessionWithTaskGroup):
+             handler = self.notification_handlers.get(request.method)
+         method = 'invalid method' if handler is None else request.method
+ 
++        # A single BTG legacy wallet sends headers.subscribe([]) before its
++        # server.version handshake.  Permit only that bounded first request.
++        legacy_preversion_header = (
++            not self.sv_seen and not self.sv_negotiated.is_set()
++            and self.allow_legacy_protocol
++            and not self.legacy_preversion_headers_subscribed
++            and isinstance(request, Request)
++            and request.method == 'blockchain.headers.subscribe'
++            and request.args == []
++        )
++
+         # Version negotiation must happen before any other messages.
+         if not self.sv_seen and method != 'server.version':
++            if legacy_preversion_header:
++                self.legacy_preversion_headers_subscribed = True
++                await self.taskgroup.spawn(self._expire_legacy_handshake())
++                self._method_counts[method] += 1
++                self.session_mgr._method_counts[method] += 1
++                self.subscribe_headers = True
++                self.legacy_headers_raw = False
++                self.bump_cost(0.25)
++                return self._legacy_subscribed_header()
+             self.logger.info(f'closing session: server.version must be first msg. got: {method}')
+-            await self._do_crash_old_electrum_client()
++            await self.maybe_crash_on_preversion_request()
+             raise ReplyAndDisconnect(RPCError(
+                 BAD_REQUEST, f'use server.version to identify client'))
+         # Wait for version negotiation to finish before processing other messages.
+@@ -1323,6 +1355,16 @@ class SessionBase(RPCSessionWithTaskGroup):
+         coro = handler_invocation(handler, request)()
+         return await coro
+ 
++    async def maybe_crash_on_preversion_request(self) -> None:
++        """Preserve upstream behavior except for BTG's safe legacy cutoff."""
++        if self.coin.NAME != 'BitcoinGold':
++            await self._do_crash_old_electrum_client()
++
++    async def _expire_legacy_handshake(self) -> None:
++        await asyncio.sleep(self.LEGACY_HANDSHAKE_GRACE)
++        if self.legacy_preversion_headers_subscribed and not self.sv_negotiated.is_set():
++            await self.close(force_after=1.0)
++
+     def protocol_version_string(self) -> str:
+         raise NotImplementedError()
+ 
+@@ -1348,6 +1390,7 @@ class ElectrumX(SessionBase):
+     '''A TCP server that handles incoming Electrum connections.'''
+ 
+     PROTOCOL_MIN = (1, 4)
++    LEGACY_HANDSHAKE_GRACE = 10
+     # consider bumping Coin.MIN_REQUIRED_DAEMON_VERSION too when releasing a new protocol version
+     PROTOCOL_MAX = (1, 7, 0)
+ 
+@@ -1369,6 +1412,12 @@ class ElectrumX(SessionBase):
+             util.version_string(ver)
+             for ver in (cls.PROTOCOL_MIN, cls.PROTOCOL_MAX))
+ 
++    @classmethod
++    def legacy_protocol_min_max_strings(cls, enabled: bool) -> tuple[str, str]:
++        if not enabled:
++            return cls.protocol_min_max_strings()
++        return util.version_string((1, 2)), util.version_string(cls.PROTOCOL_MAX)
++
+     @classmethod
+     def server_features(cls, env: 'Env') -> dict[str, Any]:
+         '''Return the server features dictionary.'''
+@@ -1378,7 +1427,8 @@ class ElectrumX(SessionBase):
+             if service.protocol not in port_dict:
+                 port_dict[f'{service.protocol}_port'] = service.port
+ 
+-        min_str, max_str = cls.protocol_min_max_strings()
++        min_str, max_str = cls.legacy_protocol_min_max_strings(
++            getattr(env, 'allow_legacy_protocol', False))
+         return {
+             'hosts': hosts_dict,
+             'pruning': None,
+@@ -1405,6 +1455,41 @@ class ElectrumX(SessionBase):
+     def protocol_version_string(self):
+         return util.version_string(self.protocol_tuple)
+ 
++    @staticmethod
++    def _legacy_server_version_key(client_name, protocol_version):
++        if isinstance(protocol_version, list) and len(protocol_version) == 2:
++            protocol_version = tuple(protocol_version)
++        return client_name, protocol_version
++
++    def _validate_legacy_protocol_input(self, protocol_version):
++        if not self.allow_legacy_protocol or protocol_version is None:
++            return
++        if isinstance(protocol_version, list) and len(protocol_version) == 2:
++            if any(not isinstance(version, str) for version in protocol_version):
++                raise ReplyAndDisconnect(RPCError(
++                    BAD_REQUEST, 'protocol version range values must be strings'))
++            versions = protocol_version
++        else:
++            versions = (protocol_version,)
++        for version in versions:
++            if not isinstance(version, str):
++                continue
++            if len(version) > 32:
++                raise ReplyAndDisconnect(RPCError(
++                    BAD_REQUEST, 'protocol version string too long'))
++            parts = version.split('.')
++            if len(parts) > 3 or any(
++                    not part.isascii() or not part.isdigit() or len(part) > 9
++                    for part in parts):
++                raise ReplyAndDisconnect(RPCError(
++                    BAD_REQUEST, 'invalid protocol version string'))
++
++    @staticmethod
++    def _validate_legacy_client_name(client_name):
++        if not isinstance(client_name, str) or len(client_name) > 100:
++            raise ReplyAndDisconnect(RPCError(
++                BAD_REQUEST, 'legacy client name must be a string of at most 100 characters'))
++
+     def extra_cost(self) -> float:
+         return self.session_mgr.extra_cost(self)
+ 
+@@ -1553,6 +1638,8 @@ class ElectrumX(SessionBase):
+ 
+     async def subscribe_headers_result(self):
+         '''The result of a header subscription or notification.'''
++        if self.allow_legacy_protocol and not self.legacy_headers_raw:
++            return self._legacy_subscribed_header()
+         return self.session_mgr.hsub_results
+ 
+     async def phandle_headers_subscribe(self):
+@@ -1561,6 +1648,21 @@ class ElectrumX(SessionBase):
+         self.bump_cost(0.25)
+         return await self.subscribe_headers_result()
+ 
++    async def _phandle_legacy_headers_subscribe(self, raw: bool) -> dict[str, Any]:
++        raw = assert_boolean(raw)
++        self.subscribe_headers = True
++        self.legacy_headers_raw = raw
++        self.bump_cost(0.25)
++        if raw:
++            return self.session_mgr.hsub_results
++        return self._legacy_subscribed_header()
++
++    async def phandle_legacy_headers_subscribe_12(self, raw=False) -> dict[str, Any]:
++        return await self._phandle_legacy_headers_subscribe(raw)
++
++    async def phandle_legacy_headers_subscribe_13(self, raw=True) -> dict[str, Any]:
++        return await self._phandle_legacy_headers_subscribe(raw)
++
+     async def phandle_add_peer(self, features: dict[str, Any] | Any) -> bool:
+         '''Add a peer (but only if the peer resolves to the source).'''
+         # basic input validation of 'features'
+@@ -1597,6 +1699,8 @@ class ElectrumX(SessionBase):
+     async def phandle_peers_subscribe(self):
+         '''Return the server peers as a list of (ip, host, details) tuples.'''
+         self.bump_cost(1.0)
++        if self.allow_legacy_protocol and self.protocol_tuple < self.PROTOCOL_MIN:
++            return []
+         return self.peer_mgr.on_peers_subscribe(self.is_tor())
+ 
+     async def address_status(self, hashX: bytes) -> Optional[str]:
+@@ -2001,6 +2105,61 @@ class ElectrumX(SessionBase):
+         self.bump_cost(cost)
+         return result
+ 
++    @staticmethod
++    def _legacy_btg_header(raw_header: bytes, height: int) -> dict[str, Any]:
++        """Return the decoded BTG header object used by Electrum protocol 1.2."""
++        return {
++            'block_height': height,
++            'version': int.from_bytes(raw_header[0:4], 'little'),
++            'prev_block_hash': raw_header[4:36][::-1].hex(),
++            'merkle_root': raw_header[36:68][::-1].hex(),
++            'reserved': raw_header[72:100][::-1].hex(),
++            'timestamp': int.from_bytes(raw_header[100:104], 'little'),
++            'bits': int.from_bytes(raw_header[104:108], 'little'),
++            'nonce': raw_header[108:140][::-1].hex(),
++            'solution': raw_header[140:][::-1].hex(),
++        }
++
++    async def legacy_electrum_header(self, height: int) -> dict[str, Any]:
++        height = legacy_non_negative_integer(height, 'height')
++        if height > self.db.db_height:
++            raise RPCError(BAD_REQUEST, f'height {height:,d} out of range')
++        header = await self.session_mgr.raw_header(height)
++        self.bump_cost(1.0)
++        return self._legacy_btg_header(header, height)
++
++    def _legacy_subscribed_header(self) -> dict[str, Any]:
++        """Decode the same atomic header snapshot used by raw subscribers."""
++        snapshot = self.session_mgr.hsub_results
++        if snapshot is None:
++            raise RPCError(BAD_REQUEST, 'header subscription is not ready')
++        raw_header = bytes.fromhex(snapshot['hex'])
++        height = snapshot['height']
++        self.bump_cost(1.0)
++        return self._legacy_btg_header(raw_header, height)
++
++    async def phandle_legacy_block_get_chunk(self, index: int) -> str:
++        index = legacy_non_negative_integer(index, 'index')
++        chunk_size = self.coin.CHUNK_SIZE
++        start_height = index * chunk_size
++        if start_height > self.db.db_height:
++            headers = b''
++        else:
++            headers, _ = await self.db.read_headers(start_height, chunk_size)
++        self.bump_cost(0.25 + chunk_size / 50)
++        return headers.hex()
++
++    async def phandle_legacy_block_get_header(self, height: int) -> dict[str, Any]:
++        return await self.legacy_electrum_header(height)
++
++    async def phandle_legacy_block_header_13(self, height: int) -> str:
++        height = legacy_non_negative_integer(height, 'height')
++        if height > self.db.db_height:
++            raise RPCError(BAD_REQUEST, f'height {height:,d} out of range')
++        header = await self.session_mgr.raw_header(height)
++        self.bump_cost(0.25)
++        return header.hex()
++
+     async def block_headers_array(self, start_height: int, count: int, cp_height: int = 0) -> dict[str, Any]:
+         '''Return block headers in an array for the main chain;
+         starting at start_height.
+@@ -2208,7 +2367,14 @@ class ElectrumX(SessionBase):
+               and ignored by the server, to allow for future extensions.
+         '''
+         self.bump_cost(0.5)
++        client_name_input = client_name
++        self._validate_legacy_protocol_input(protocol_version)
+         if self.sv_seen:
++            if self.legacy_server_version_args is not None:
++                key = self._legacy_server_version_key(client_name, protocol_version)
++                if key == self.legacy_server_version_args[:2]:
++                    return self.legacy_server_version_args[2]
++                raise RPCError(BAD_REQUEST, 'server.version arguments changed after negotiation')
+             raise RPCError(BAD_REQUEST, f'server.version already sent')
+         self.sv_seen = True
+ 
+@@ -2222,8 +2388,16 @@ class ElectrumX(SessionBase):
+ 
+         # Find the highest common protocol version.  Disconnect if
+         # that protocol version in unsupported.
++        protocol_min = (1, 2) if self.allow_legacy_protocol else self.PROTOCOL_MIN
+         ptuple, client_min = util.protocol_version(
+-            protocol_version, self.PROTOCOL_MIN, self.PROTOCOL_MAX)
++            protocol_version, protocol_min, self.PROTOCOL_MAX)
++
++        if self.legacy_preversion_headers_subscribed and ptuple != (1, 2):
++            raise ReplyAndDisconnect(RPCError(
++                BAD_REQUEST, 'pre-version header subscription requires protocol 1.2'))
++
++        if ptuple is not None and ptuple < self.PROTOCOL_MIN:
++            self._validate_legacy_client_name(client_name_input)
+ 
+         await self.maybe_crash_old_client(ptuple, self.env.coin.CRASH_CLIENT_VER)
+ 
+@@ -2237,7 +2411,12 @@ class ElectrumX(SessionBase):
+         self.set_request_handlers(ptuple)
+ 
+         self.sv_negotiated.set()
+-        return electrumx.version, self.protocol_version_string()
++        response = (electrumx.version, self.protocol_version_string())
++        if ptuple < self.PROTOCOL_MIN:
++            name_key, protocol_key = self._legacy_server_version_key(
++                client_name, protocol_version)
++            self.legacy_server_version_args = (name_key, protocol_key, response)
++        return response
+ 
+     async def phandle_transaction_broadcast(self, raw_tx: str | Any) -> str:
+         '''Broadcast a raw transaction to the network.
+@@ -2427,6 +2606,16 @@ class ElectrumX(SessionBase):
+         }
+         notif_handlers = {}
+ 
++        if self.allow_legacy_protocol and ptuple < self.PROTOCOL_MIN:
++            self.legacy_headers_raw = ptuple >= (1, 3)
++            handlers['blockchain.block.get_header'] = self.phandle_legacy_block_get_header
++            handlers['blockchain.block.get_chunk'] = self.phandle_legacy_block_get_chunk
++            handlers['blockchain.headers.subscribe'] = (
++                self.phandle_legacy_headers_subscribe_12
++                if ptuple < (1, 3) else self.phandle_legacy_headers_subscribe_13)
++            if ptuple >= (1, 3):
++                handlers['blockchain.block.header'] = self.phandle_legacy_block_header_13
++
+         if ptuple < (1, 7):
+             handlers['blockchain.scripthash.get_balance'] = self.phandle_scripthash_get_balance
+             handlers['blockchain.scripthash.get_history'] = self.phandle_scripthash_get_history
+diff --git a/tests/server/test_block_processor_reorg_poll.py b/tests/server/test_block_processor_reorg_poll.py
+new file mode 100644
+index 0000000..81b5d33
+--- /dev/null
++++ b/tests/server/test_block_processor_reorg_poll.py
+@@ -0,0 +1,127 @@
++"""Tests for bounded same-height tip checks while indexing is caught up."""
++
++import asyncio
++from types import SimpleNamespace
++
++import pytest
++
++from electrumx.lib.hash import hash_to_hex_str
++from electrumx.server.block_processor import BlockProcessor
++from electrumx.server.daemon import DaemonError
++
++
++class FakeDaemon:
++    def __init__(self, height, result=None, error=None, on_read=None):
++        self.height = height
++        self.result = result
++        self.error = error
++        self.on_read = on_read
++        self.calls = []
++
++    def cached_height(self):
++        return self.height
++
++    async def block_hex_hashes(self, height, count):
++        self.calls.append((height, count))
++        if self.on_read:
++            await self.on_read()
++        if self.error:
++            raise self.error
++        return self.result
++
++
++def make_processor(*, daemon_height=10, daemon_hash=None, on_read=None, error=None):
++    processor = BlockProcessor.__new__(BlockProcessor)
++    processor.height = 10
++    processor.tip = b'\x11' * 32
++    processor.daemon = FakeDaemon(
++        daemon_height,
++        daemon_hash if daemon_hash is not None else [hash_to_hex_str(processor.tip)],
++        error=error,
++        on_read=on_read,
++    )
++    processor._caught_up_event = asyncio.Event()
++    processor._caught_up_event.set()
++    processor.blocks_event = asyncio.Event()
++    processor.reorg_count = 0
++    processor.logger = SimpleNamespace(info=lambda _message: None)
++    processor.reorgs = []
++
++    async def reorg_chain(count=None):
++        processor.reorgs.append(count)
++
++    processor.reorg_chain = reorg_chain
++    return processor
++
++
++@pytest.mark.asyncio
++async def test_caught_up_stable_tip_makes_one_bounded_hash_request():
++    processor = make_processor()
++
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == [(10, 1)]
++    assert processor.reorgs == []
++
++
++@pytest.mark.asyncio
++async def test_caught_up_same_height_replacement_uses_existing_reorg_path_once():
++    processor = make_processor(daemon_hash=['22' * 32])
++
++    assert await processor._check_caught_up_tip() is True
++    assert processor.daemon.calls == [(10, 1)]
++    assert processor.reorgs == [None]
++
++
++@pytest.mark.asyncio
++async def test_ahead_daemon_or_pending_work_skips_tip_request():
++    processor = make_processor(daemon_height=11)
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == []
++
++    processor = make_processor()
++    processor.blocks_event.set()
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == []
++
++    processor = make_processor()
++    processor.reorg_count = 2
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('race', ['tip', 'blocks_event', 'reorg_count', 'daemon_height'])
++async def test_changed_local_state_discards_hash_result(race):
++    processor = None
++
++    async def change_state():
++        if race == 'tip':
++            processor.tip = b'\x33' * 32
++        elif race == 'blocks_event':
++            processor.blocks_event.set()
++        elif race == 'reorg_count':
++            processor.reorg_count = 2
++        elif race == 'daemon_height':
++            processor.daemon.height = 11
++
++    processor = make_processor(daemon_hash=['22' * 32], on_read=change_state)
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == [(10, 1)]
++    assert processor.reorgs == []
++
++
++@pytest.mark.asyncio
++async def test_daemon_hash_error_is_nonfatal_and_retried_later():
++    processor = make_processor(error=DaemonError('temporary RPC failure'))
++
++    assert await processor._check_caught_up_tip() is False
++    assert processor.daemon.calls == [(10, 1)]
++    assert processor.reorgs == []
++
++
++@pytest.mark.asyncio
++async def test_tip_check_propagates_cancellation():
++    processor = make_processor(error=asyncio.CancelledError())
++
++    with pytest.raises(asyncio.CancelledError):
++        await processor._check_caught_up_tip()
+diff --git a/tests/server/test_env.py b/tests/server/test_env.py
+index 12d5176..01e0e9f 100644
+--- a/tests/server/test_env.py
++++ b/tests/server/test_env.py
+@@ -143,6 +143,33 @@ def test_COIN_NET():
+     assert e.coin == lib_coins.TokenPay
+ 
+ 
++def test_ALLOW_LEGACY_PROTOCOL_is_default_off_and_BTG_only():
++    setup_base_env()
++    assert Env().allow_legacy_protocol is False
++
++    for value in ('false', 'no', 'off', '0', ''):
++        os.environ['ALLOW_LEGACY_PROTOCOL'] = value
++        assert Env().allow_legacy_protocol is False
++
++    os.environ['ALLOW_LEGACY_PROTOCOL'] = 'yes'
++    for net, coin in (('mainnet', lib_coins.BitcoinGold),
++                      ('testnet', lib_coins.BitcoinGoldTestnet),
++                      ('regtest', lib_coins.BitcoinGoldRegtest)):
++        os.environ['COIN'] = 'BitcoinGold'
++        os.environ['NET'] = net
++        assert Env().coin is coin
++        assert Env().allow_legacy_protocol is True
++
++    os.environ['COIN'] = 'Bitcoin'
++    os.environ['NET'] = 'mainnet'
++    with pytest.raises(Env.Error, match='only for BitcoinGold'):
++        Env()
++
++    os.environ['ALLOW_LEGACY_PROTOCOL'] = 'maybe'
++    with pytest.raises(Env.Error, match='must be a boolean'):
++        Env()
++
++
+ def test_CACHE_MB():
+     assert_integer('CACHE_MB', 'cache_MB', 1200)
+ 
+diff --git a/tests/server/test_legacy_protocol.py b/tests/server/test_legacy_protocol.py
+new file mode 100644
+index 0000000..9c49258
+--- /dev/null
++++ b/tests/server/test_legacy_protocol.py
+@@ -0,0 +1,285 @@
++"""Focused tests for the opt-in BitcoinGold legacy protocol adapter."""
++
++import asyncio
++from types import SimpleNamespace
++
++import pytest
++
++from aiorpcx import ReplyAndDisconnect, RPCError
++from electrumx.server.session import ElectrumX, SessionManager
++
++
++def test_legacy_btg_header_matches_old_client_shape():
++    raw = bytearray(145)
++    raw[0:4] = (2).to_bytes(4, 'little')
++    raw[4:36] = bytes(range(4, 36))
++    raw[36:68] = bytes(range(36, 68))
++    raw[68:72] = (987654).to_bytes(4, 'little')  # embedded height is ignored
++    raw[72:100] = bytes(range(72, 100))
++    raw[100:104] = (1_700_000_000).to_bytes(4, 'little')
++    raw[104:108] = bytes.fromhex('1d00ffff')
++    raw[108:140] = bytes(range(108, 140))
++    raw[140:] = bytes.fromhex('aabbccddeeff')
++
++    header = ElectrumX._legacy_btg_header(bytes(raw), 123)
++
++    assert header == {
++        'block_height': 123,
++        'version': 2,
++        'prev_block_hash': bytes(range(4, 36))[::-1].hex(),
++        'merkle_root': bytes(range(36, 68))[::-1].hex(),
++        'reserved': bytes(range(72, 100))[::-1].hex(),
++        'timestamp': 1_700_000_000,
++        'bits': int.from_bytes(bytes.fromhex('1d00ffff'), 'little'),
++        'nonce': bytes(range(108, 140))[::-1].hex(),
++        'solution': bytes.fromhex('aabbccddeeff')[::-1].hex(),
++    }
++
++
++def test_legacy_dispatch_is_opt_in_and_does_not_restore_address_api():
++    session = ElectrumX.__new__(ElectrumX)
++    session.allow_legacy_protocol = False
++    session.set_request_handlers((1, 4))
++    assert 'blockchain.block.get_chunk' not in session.request_handlers
++
++    session.allow_legacy_protocol = True
++    session.set_request_handlers((1, 2))
++    assert 'blockchain.block.get_header' in session.request_handlers
++    assert 'blockchain.block.get_chunk' in session.request_handlers
++    assert session.request_handlers['blockchain.headers.subscribe'].__name__ == \
++        'phandle_legacy_headers_subscribe_12'
++    assert 'blockchain.address.get_history' not in session.request_handlers
++    assert 'blockchain.scripthash.get_history' in session.request_handlers
++
++    session.set_request_handlers((1, 3))
++    assert session.request_handlers['blockchain.headers.subscribe'].__name__ == \
++        'phandle_legacy_headers_subscribe_13'
++    assert session.request_handlers['blockchain.block.header'].__name__ == \
++        'phandle_legacy_block_header_13'
++    assert 'blockchain.block.get_header' in session.request_handlers
++    assert 'blockchain.block.get_chunk' in session.request_handlers
++
++    session.set_request_handlers((1, 4))
++    assert session.request_handlers['blockchain.block.header'].__name__ == \
++        'phandle_block_header'
++    assert 'blockchain.block.get_chunk' not in session.request_handlers
++
++
++@pytest.mark.asyncio
++async def test_legacy_chunk_uses_coin_chunk_size_and_bounds_indexes():
++    session = ElectrumX.__new__(ElectrumX)
++    calls = []
++
++    async def read_headers(start, count):
++        calls.append((start, count))
++        return b'\x01\x02', 1
++
++    costs = []
++    session.coin = SimpleNamespace(CHUNK_SIZE=252)
++    session.db = SimpleNamespace(db_height=999, read_headers=read_headers)
++    session.bump_cost = costs.append
++
++    assert await session.phandle_legacy_block_get_chunk(2) == '0102'
++    assert calls == [(504, 252)]
++    assert costs == [0.25 + 252 / 50]
++
++    calls.clear()
++    assert await session.phandle_legacy_block_get_chunk(4) == ''
++    assert calls == []
++    assert await session.phandle_legacy_block_get_chunk(10**100) == ''
++    for bad_index in (-1, True, 1.5, '2'):
++        with pytest.raises(RPCError):
++            await session.phandle_legacy_block_get_chunk(bad_index)
++
++    for bad_height in (-1, True, 1.5, '2'):
++        with pytest.raises(RPCError):
++            await session.legacy_electrum_header(bad_height)
++
++
++@pytest.mark.asyncio
++async def test_legacy_header_subscription_raw_flag_controls_responses_and_notifications():
++    session = ElectrumX.__new__(ElectrumX)
++    session.allow_legacy_protocol = True
++    session.legacy_headers_raw = False
++    session.subscribe_headers = False
++    async def no_database_reread(height):
++        raise AssertionError(f'legacy subscription reread header at {height}')
++
++    session.session_mgr = SimpleNamespace(
++        hsub_results={'hex': (b'\x01' + bytes(139)).hex(), 'height': 4},
++        raw_header=no_database_reread)
++    session.db = SimpleNamespace(db_height=2)  # notifications may lag the cached tip
++    session.bump_cost = lambda cost: None
++    decoded = ElectrumX._legacy_btg_header(b'\x01' + bytes(139), 4)
++
++    assert await session.phandle_legacy_headers_subscribe_12() == decoded
++    assert await session.subscribe_headers_result() == decoded
++    assert await session.phandle_legacy_headers_subscribe_12(True) == {
++        'hex': (b'\x01' + bytes(139)).hex(), 'height': 4}
++    assert await session.subscribe_headers_result() == {
++        'hex': (b'\x01' + bytes(139)).hex(), 'height': 4}
++    assert await session.phandle_legacy_headers_subscribe_13() == {
++        'hex': (b'\x01' + bytes(139)).hex(), 'height': 4}
++    assert await session.phandle_legacy_headers_subscribe_13(False) == decoded
++    assert await session.subscribe_headers_result() == decoded
++
++
++@pytest.mark.asyncio
++async def test_same_height_reorg_refreshes_cached_header_subscription_snapshot():
++    old_header = b'old-header'
++    new_header = b'new-header'
++
++    async def raw_header(height):
++        assert height == 10
++        return new_header
++
++    class Logger:
++        def debug(self, _message):
++            pass
++
++    notified = []
++
++    async def notify(**kwargs):
++        notified.append(kwargs['height_changed'])
++
++    async def spawn(coro):
++        await coro
++
++    session = SimpleNamespace(
++        taskgroup=SimpleNamespace(joined=False, spawn=spawn), notify=notify)
++    manager = SessionManager.__new__(SessionManager)
++    manager.notified_height = 10
++    manager.notified_tip = b'old-tip'
++    manager.hsub_results = {'hex': old_header.hex(), 'height': 10}
++    manager.db = SimpleNamespace(db_height=10, db_tip=b'new-tip')
++    manager.env = SimpleNamespace(
++        coin=SimpleNamespace(header_hash_rev=lambda _header: b'new-tip'))
++    manager.raw_header = raw_header
++    manager.logger = Logger()
++    manager.notified_height_changed = asyncio.Event()
++    hashx = b'hashX'
++    outpoint = ('txid', 0)
++    manager._history_cache = {hashx: [('stale', 1)]}
++    manager.oc_txo_status_cache = {outpoint: 'stale'}
++    manager.sessions = [session]
++
++    await SessionManager._notify_sessions(
++        manager, touched_hashxs={hashx}, touched_outpoints={outpoint}, height=10)
++
++    assert manager.hsub_results == {'hex': new_header.hex(), 'height': 10}
++    assert manager.notified_tip == b'new-tip'
++    assert hashx not in manager._history_cache
++    assert outpoint not in manager.oc_txo_status_cache
++    assert notified == [True]
++
++
++@pytest.mark.asyncio
++async def test_same_height_same_tip_does_not_refresh_cached_header():
++    header = b'header'
++
++    async def unexpected_refresh(_height):
++        raise AssertionError('unchanged tip should not refresh the header')
++
++    manager = SessionManager.__new__(SessionManager)
++    manager.notified_height = 10
++    manager.notified_tip = b'same-tip'
++    manager.hsub_results = {'hex': header.hex(), 'height': 10}
++    manager.db = SimpleNamespace(db_height=10, db_tip=b'same-tip')
++    manager.raw_header = unexpected_refresh
++    manager.sessions = set()
++    manager._history_cache = {}
++    manager.oc_txo_status_cache = {}
++
++    await SessionManager._notify_sessions(
++        manager, touched_hashxs=set(), touched_outpoints=set(), height=10)
++
++    assert manager.hsub_results == {'hex': header.hex(), 'height': 10}
++
++
++@pytest.mark.asyncio
++async def test_db_ahead_of_notification_does_not_refresh_same_notified_height():
++    header = b'header'
++
++    async def unexpected_refresh(_height):
++        raise AssertionError('DB-ahead tip should not refresh this notification')
++
++    manager = SessionManager.__new__(SessionManager)
++    manager.notified_height = 10
++    manager.notified_tip = b'notified-tip'
++    manager.hsub_results = {'hex': header.hex(), 'height': 10}
++    manager.db = SimpleNamespace(db_height=11, db_tip=b'db-ahead-tip')
++    manager.raw_header = unexpected_refresh
++    manager.sessions = set()
++    manager._history_cache = {}
++    manager.oc_txo_status_cache = {}
++
++    await SessionManager._notify_sessions(
++        manager, touched_hashxs=set(), touched_outpoints=set(), height=10)
++
++    assert manager.hsub_results == {'hex': header.hex(), 'height': 10}
++
++
++@pytest.mark.asyncio
++async def test_legacy_preversion_rejection_skips_btg_crash_but_not_other_coins():
++    session = ElectrumX.__new__(ElectrumX)
++    crashes = []
++
++    async def crash_client():
++        crashes.append(True)
++
++    session._do_crash_old_electrum_client = crash_client
++    session.coin = SimpleNamespace(NAME='BitcoinGold')
++    await session.maybe_crash_on_preversion_request()
++    assert crashes == []
++
++    session.coin = SimpleNamespace(NAME='Bitcoin')
++    await session.maybe_crash_on_preversion_request()
++    assert crashes == [True]
++
++
++@pytest.mark.asyncio
++async def test_legacy_peer_subscription_is_empty_but_modern_peers_are_unchanged():
++    session = ElectrumX.__new__(ElectrumX)
++    session.allow_legacy_protocol = True
++    session.bump_cost = lambda cost: None
++    calls = []
++
++    def peers(is_tor):
++        calls.append(is_tor)
++        return [('127.0.0.1', 'peer', ['v1.7'])]
++
++    session.peer_mgr = SimpleNamespace(on_peers_subscribe=peers)
++    session.is_tor = lambda: False
++    session.protocol_tuple = (1, 2)
++    assert await session.phandle_peers_subscribe() == []
++    assert calls == []
++
++    session.protocol_tuple = (1, 4)
++    assert await session.phandle_peers_subscribe() == [
++        ('127.0.0.1', 'peer', ['v1.7'])]
++    assert calls == [False]
++
++
++@pytest.mark.asyncio
++async def test_legacy_server_version_cache_is_bounded_and_immutable():
++    session = ElectrumX.__new__(ElectrumX)
++    session.allow_legacy_protocol = True
++    session.sv_seen = True
++    response = ('ElectrumX 2.0.1', '1.2')
++    session.legacy_server_version_args = ('3.2.1', ('1.2', '1.2'), response)
++    session.bump_cost = lambda cost: None
++    requested_range = ['1.2', '1.2']
++
++    assert await session.phandle_server_version('3.2.1', requested_range) == response
++    requested_range[0] = '1.7'
++    assert session.legacy_server_version_args[1] == ('1.2', '1.2')
++    assert isinstance(session.legacy_server_version_args[1], tuple)
++
++    with pytest.raises(ReplyAndDisconnect):
++        session._validate_legacy_client_name('x' * 101)
++    with pytest.raises(ReplyAndDisconnect):
++        session._validate_legacy_protocol_input('1.' + '2' * 31)
++    with pytest.raises(ReplyAndDisconnect):
++        session._validate_legacy_protocol_input([[['oversized']], '1.2'])
++    with pytest.raises(ReplyAndDisconnect):
++        session._validate_legacy_protocol_input([{'mutable': 'value'}, '1.2'])
